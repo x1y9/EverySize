@@ -11,7 +11,14 @@ eframe = "0.31"
 everything-direct = "0.1.0"
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["ico"] }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Globalization"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+] }
 
 [profile.release]
 opt-level = "z"

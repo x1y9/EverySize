@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -10,7 +11,12 @@ use everything_direct::{
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, HWND};
-use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FO_DELETE, SHFILEOPSTRUCTW};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, SHGetFileInfoW, FOF_ALLOWUNDO, FO_DELETE, SHFILEINFOW, SHFILEOPSTRUCTW,
+    SHGFI_FLAGS,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod i18n;
 use crate::i18n::Lang;
@@ -118,6 +124,89 @@ struct EverythingBrowser {
     pending_delete: Option<String>,
     sort_column: SortColumn,
     sort_ascending: bool,
+    icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+fn get_or_load_icon<'a>(
+    cache: &'a mut HashMap<String, Option<egui::TextureHandle>>,
+    ctx: &'a egui::Context,
+    ext: &str,
+) -> Option<&'a egui::TextureHandle> {
+    let ext = ext.to_lowercase();
+    if !cache.contains_key(&ext) {
+        let icon = unsafe { load_shell_icon(ctx, &ext) };
+        cache.insert(ext.clone(), icon);
+    }
+    cache.get(&ext).and_then(|o| o.as_ref())
+}
+
+unsafe fn load_shell_icon(ctx: &egui::Context, ext: &str) -> Option<egui::TextureHandle> {
+    let test_name = format!("file{}", ext);
+    let wide: Vec<u16> = test_name.encode_utf16().chain(Some(0)).collect();
+    let mut shfi: SHFILEINFOW = std::mem::zeroed();
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    let result = SHGetFileInfoW(
+        PCWSTR::from_raw(wide.as_ptr()),
+        FILE_FLAGS_AND_ATTRIBUTES(0),
+        Some(&mut shfi as *mut _),
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_FLAGS(0x100 | 0x1 | 0x10),
+    );
+    if result == 0 {
+        return None;
+    }
+    let hicon = shfi.hIcon;
+
+    let mut ii: ICONINFO = std::mem::zeroed();
+    if GetIconInfo(hicon, &mut ii).is_ok() {
+        let mut bm: BITMAP = std::mem::zeroed();
+        let written = GetObjectW(
+            HGDIOBJ(ii.hbmColor.0 as *mut _),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        );
+        if written != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+            let w = bm.bmWidth;
+            let h = bm.bmHeight;
+            let hdc = CreateCompatibleDC(Some(HDC::default()));
+            if !hdc.is_invalid() {
+                let _ = SelectObject(hdc, HGDIOBJ(ii.hbmColor.0 as *mut _));
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+                let mut pixels = vec![0u8; (w * h * 4) as usize];
+                let ret = GetDIBits(
+                    hdc,
+                    ii.hbmColor,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr() as *mut _),
+                    &mut bmi as *mut _,
+                    DIB_USAGE(0),
+                );
+                let _ = DeleteDC(hdc);
+                if ret != 0 {
+                    for chunk in pixels.chunks_exact_mut(4) {
+                        chunk.swap(0, 2);
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied([w as _, h as _], &pixels);
+                    let tex = ctx.load_texture("shicon", image, Default::default());
+                    let _ = DestroyIcon(hicon);
+                    let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0 as *mut _));
+                    let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0 as *mut _));
+                    return Some(tex);
+                }
+            }
+        }
+        let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0 as *mut _));
+        let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0 as *mut _));
+    }
+    let _ = DestroyIcon(hicon);
+    None
 }
 
 impl EverythingBrowser {
@@ -265,6 +354,7 @@ impl EverythingBrowser {
         sort_ascending: bool,
         client: Option<&EverythingClient>,
         lang: Lang,
+        icon_cache: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) {
         let name = node.name.clone();
         let size_str = fmt_size(node.size);
@@ -293,6 +383,19 @@ impl EverythingBrowser {
                 }
             } else {
                 ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
+            }
+
+            if !is_folder {
+                let ext = std::path::Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e))
+                    .unwrap_or_default();
+                if let Some(tex) = get_or_load_icon(icon_cache, ui.ctx(), &ext) {
+                    ui.add(egui::Image::new(tex).max_width(16.0));
+                } else {
+                    ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
+                }
             }
 
             let is_selected = selected_path.as_deref() == Some(&full_path);
@@ -359,6 +462,7 @@ impl EverythingBrowser {
                         sort_ascending,
                         client,
                         lang,
+                        icon_cache,
                     );
                 }
             });
@@ -484,6 +588,7 @@ impl eframe::App for EverythingBrowser {
                             self.sort_ascending,
                             self.client.as_ref(),
                             self.lang,
+                            &mut self.icon_cache,
                         );
                     }
                 }
@@ -623,6 +728,7 @@ fn main() -> eframe::Result<()> {
                 pending_delete: None,
                 sort_column: SortColumn::Size,
                 sort_ascending: false,
+                icon_cache: HashMap::new(),
             }))
         }),
     )
