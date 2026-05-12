@@ -12,3 +12,10 @@ everything-direct = "0.1.0"
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Globalization"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
