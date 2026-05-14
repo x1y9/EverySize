@@ -446,7 +446,8 @@ impl EverythingBrowser {
 
         if toggle {
             node.expanded = !node.expanded;
-            if node.expanded && !node.loaded {
+            if node.expanded {
+                node.loaded = false;
                 Self::load_children(node, sort_column, sort_ascending, client);
             }
         }
