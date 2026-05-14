@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod i18n;
 use crate::i18n::Lang;
 
-fn delete_to_recycle_bin(path: &str) {
+fn delete_path(path: &str, permanent: bool) {
     let wide: Vec<u16> = path
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -32,7 +32,7 @@ fn delete_to_recycle_bin(path: &str) {
         wFunc: FO_DELETE,
         pFrom: PCWSTR::from_raw(wide.as_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: FOF_ALLOWUNDO.0 as u16,
+        fFlags: if permanent { 0 } else { FOF_ALLOWUNDO.0 as u16 },
         fAnyOperationsAborted: false.into(),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),
@@ -122,6 +122,7 @@ struct EverythingBrowser {
     selected_drive: Option<String>,
     selected_path: Option<String>,
     pending_delete: Option<String>,
+    permanent_delete: bool,
     sort_column: SortColumn,
     sort_ascending: bool,
     icon_cache: HashMap<String, Option<egui::TextureHandle>>,
@@ -601,18 +602,20 @@ impl eframe::App for EverythingBrowser {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(self.lang.tr("dlg_delete_msg"));
                     ui.label(egui::RichText::new(path).strong());
+                    ui.checkbox(&mut self.permanent_delete, self.lang.tr("dlg_delete_permanent"));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(self.lang.tr("btn_delete")).clicked() {
-                            delete_to_recycle_bin(path);
+                            delete_path(path, self.permanent_delete);
                             Self::remove_node(&mut self.roots, path);
                             self.pending_delete = None;
                             self.selected_path = None;
+                            self.permanent_delete = false;
                         }
                         if ui.button(self.lang.tr("btn_cancel")).clicked() {
                             self.pending_delete = None;
+                            self.permanent_delete = false;
                         }
                     });
                 });
@@ -726,6 +729,7 @@ fn main() -> eframe::Result<()> {
                 selected_drive: None,
                 selected_path: None,
                 pending_delete: None,
+                permanent_delete: false,
                 sort_column: SortColumn::Size,
                 sort_ascending: false,
                 icon_cache: HashMap::new(),

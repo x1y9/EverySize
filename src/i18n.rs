@@ -33,9 +33,9 @@ impl Lang {
                 "ctx_open_explorer" => "在资源管理器中打开",
                 "ctx_delete" => "删除",
                 "dlg_delete_title" => "确认删除",
-                "dlg_delete_msg" => "确定将以下内容移到回收站？",
                 "btn_delete" => "删除",
                 "btn_cancel" => "取消",
+                "dlg_delete_permanent" => "彻底删除（不经过回收站）",
                 _ => key,
             },
             Lang::En => match key {
@@ -53,9 +53,9 @@ impl Lang {
                 "ctx_open_explorer" => "Open in Explorer",
                 "ctx_delete" => "Delete",
                 "dlg_delete_title" => "Confirm Delete",
-                "dlg_delete_msg" => "Move the following to Recycle Bin?",
                 "btn_delete" => "Delete",
                 "btn_cancel" => "Cancel",
+                "dlg_delete_permanent" => "Permanently delete (skip Recycle Bin)",
                 _ => key,
             },
         }
