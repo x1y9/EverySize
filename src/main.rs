@@ -1,17 +1,21 @@
 #![windows_subsystem = "windows"]
 
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
+use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::Duration;
 
 use chrono::DateTime;
 use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 use everything_direct::{
     bindings::IpcItemFlags, EverythingClient, FileInfo, QueryInfo, RequestFlags,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, HWND};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHGetFileInfoW, FOF_ALLOWUNDO, FO_DELETE, SHFILEINFOW, SHFILEOPSTRUCTW,
     SHGFI_FLAGS,
@@ -21,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod i18n;
 use crate::i18n::Lang;
 
-fn delete_path(path: &str, permanent: bool) {
+fn delete_path(path: &str, permanent: bool) -> bool {
     let wide: Vec<u16> = path
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -38,8 +42,13 @@ fn delete_path(path: &str, permanent: bool) {
         lpszProgressTitle: PCWSTR::null(),
     };
     let result = unsafe { SHFileOperationW(&mut op) };
-    if result != 0 {
-        eprintln!("SHFileOperationW failed: {}", result);
+    if result != 0 || op.fAnyOperationsAborted.as_bool() {
+        if result != 0 {
+            eprintln!("SHFileOperationW failed: {}", result);
+        }
+        false
+    } else {
+        true
     }
 }
 
@@ -56,7 +65,7 @@ fn fmt_size(bytes: i64) -> String {
         size /= 1024.0;
         unit += 1;
     }
-    format!("{:.2} {}", size, UNITS[unit])
+    format!("{:.1} {}", size, UNITS[unit])
 }
 
 fn filetime_to_string(ft: FILETIME) -> String {
@@ -90,6 +99,37 @@ fn filetime_value(ft: &FILETIME) -> u64 {
     (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64
 }
 
+struct DriveInfo {
+    total: i64,
+    usage: f64,
+}
+
+fn get_drive_info(drive: &str) -> DriveInfo {
+    let path: Vec<u16> = format!("{}\\", drive).encode_utf16().chain(Some(0)).collect();
+    let mut free_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    unsafe {
+        if GetDiskFreeSpaceExW(
+            PCWSTR::from_raw(path.as_ptr()),
+            Some(&mut free_bytes),
+            Some(&mut total_bytes),
+            None,
+        )
+        .is_ok()
+        {
+            let total = total_bytes as i64;
+            let usage = if total_bytes > 0 {
+                (total_bytes - free_bytes) as f64 / total_bytes as f64
+            } else {
+                0.0
+            };
+            DriveInfo { total, usage }
+        } else {
+            DriveInfo { total: 0, usage: 0.0 }
+        }
+    }
+}
+
 fn sort_nodes(nodes: &mut [FileNode], col: SortColumn, asc: bool) {
     nodes.sort_by(|a, b| {
         let folder_cmp = b.is_folder.cmp(&a.is_folder);
@@ -111,6 +151,11 @@ fn sort_nodes(nodes: &mut [FileNode], col: SortColumn, asc: bool) {
             cmp.reverse()
         }
     });
+    for node in nodes.iter_mut() {
+        if node.expanded {
+            sort_nodes(&mut node.children, col, asc);
+        }
+    }
 }
 
 struct EverythingBrowser {
@@ -121,10 +166,11 @@ struct EverythingBrowser {
     roots: Vec<FileNode>,
     selected_drive: Option<String>,
     selected_path: Option<String>,
-    pending_delete: Option<String>,
-    permanent_delete: bool,
+    delete_tx: mpsc::Sender<(String, bool)>,
+    delete_rx: mpsc::Receiver<(String, bool)>,
     sort_column: SortColumn,
     sort_ascending: bool,
+    drive_total_space: i64,
     icon_cache: HashMap<String, Option<egui::TextureHandle>>,
 }
 
@@ -214,7 +260,7 @@ impl EverythingBrowser {
     fn load_drive(&mut self, drive: &str) {
         self.selected_drive = Some(drive.to_string());
         self.selected_path = None;
-        self.pending_delete = None;
+        self.drive_total_space = get_drive_info(drive).total;
         self.roots.clear();
 
         let client = match self.client.as_ref() {
@@ -229,7 +275,7 @@ impl EverythingBrowser {
                     | RequestFlags::SIZE
                     | RequestFlags::DATE_MODIFIED,
             )
-            .max_results(500);
+            .max_results(200000);
 
         match client.query(&query) {
             Ok(result) => {
@@ -284,7 +330,7 @@ impl EverythingBrowser {
                     | RequestFlags::SIZE
                     | RequestFlags::DATE_MODIFIED,
             )
-            .max_results(500);
+            .max_results(200000);
 
         match client.query(&query) {
             Ok(result) => {
@@ -347,15 +393,17 @@ impl EverythingBrowser {
     }
 
     fn render_node(
-        ui: &mut egui::Ui,
+        body: &mut egui_extras::TableBody<'_>,
         node: &mut FileNode,
+        depth: usize,
         selected_path: &mut Option<String>,
-        pending_delete: &mut Option<String>,
+        delete_tx: &mpsc::Sender<(String, bool)>,
         sort_column: SortColumn,
         sort_ascending: bool,
         client: Option<&EverythingClient>,
         lang: Lang,
         icon_cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+        drive_total_space: i64,
     ) {
         let name = node.name.clone();
         let size_str = fmt_size(node.size);
@@ -368,75 +416,110 @@ impl EverythingBrowser {
 
         let mut toggle = false;
         let mut clicked = false;
+        let progress = if drive_total_space > 0 {
+            node.size as f64 / drive_total_space as f64
+        } else {
+            0.0
+        };
 
-        ui.horizontal(|ui| {
-            ui.set_min_height(20.0);
-
-            if is_folder {
-                let arrow = if node.expanded { "▼" } else { "▶" };
-                let resp = ui.add(
-                    egui::Button::new(arrow)
-                        .frame(false)
-                        .min_size(egui::vec2(18.0, 18.0)),
-                );
-                if resp.clicked() {
-                    toggle = true;
+        body.row(20.0, |mut row| {
+            row.col(|ui| {
+                if progress > 0.001 {
+                    let bar_rect = ui.available_rect_before_wrap();
+                    let filled = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        egui::vec2(bar_rect.width() * progress as f32, bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(filled, 0.0, egui::Color32::from_rgba_premultiplied(0, 180, 0, 30));
                 }
-            } else {
-                ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
-            }
-
-            if !is_folder {
-                let ext = std::path::Path::new(&name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| format!(".{}", e))
-                    .unwrap_or_default();
-                if let Some(tex) = get_or_load_icon(icon_cache, ui.ctx(), &ext) {
-                    ui.add(egui::Image::new(tex).max_width(16.0));
+                ui.add_space(depth as f32 * 16.0);
+                if is_folder {
+                    let arrow = if node.expanded { "▼" } else { "▶" };
+                    let resp = ui.add(
+                        egui::Button::new(arrow)
+                            .frame(false)
+                            .min_size(egui::vec2(18.0, 18.0)),
+                    );
+                    if resp.clicked() {
+                        toggle = true;
+                    }
                 } else {
-                    ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
+                    let ext = std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| format!(".{}", e))
+                        .unwrap_or_default();
+                    if let Some(tex) = get_or_load_icon(icon_cache, ui.ctx(), &ext) {
+                        ui.add(egui::Image::new(tex).max_width(16.0));
+                    } else {
+                        ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
+                    }
                 }
-            }
-
-            let is_selected = selected_path.as_deref() == Some(&full_path);
-            let text = egui::RichText::new(&name);
-            let resp = ui.selectable_label(is_selected, text);
-            if resp.clicked() {
-                clicked = true;
-            }
-            let delete_req = std::cell::Cell::new(false);
-            resp.context_menu(|ui: &mut egui::Ui| {
-                ui.set_min_width(120.0);
-                if ui.button(lang.tr("ctx_copy_name")).clicked() {
-                    ui.ctx().copy_text(name.clone());
-                    ui.close_menu();
+                let is_selected = selected_path.as_deref() == Some(&full_path);
+                let text = egui::RichText::new(&name);
+                let resp = ui.selectable_label(is_selected, text);
+                if resp.clicked() {
+                    clicked = true;
                 }
-                if ui.button(lang.tr("ctx_copy_path")).clicked() {
-                    ui.ctx().copy_text(full_path.clone());
-                    ui.close_menu();
+                if resp.double_clicked() {
+                    if is_folder {
+                        toggle = true;
+                    } else {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/c", "start", "", &full_path])
+                            .creation_flags(0x08000000)
+                            .spawn();
+                    }
                 }
-                ui.separator();
-                if ui.button(lang.tr("ctx_open_explorer")).clicked() {
-                    let _ = std::process::Command::new("explorer")
-                        .arg("/select,")
-                        .arg(&full_path)
-                        .spawn();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button(lang.tr("ctx_delete")).clicked() {
-                    ui.close_menu();
-                    delete_req.set(true);
-                }
+                let tx = delete_tx.clone();
+                resp.context_menu(|ui: &mut egui::Ui| {
+                    ui.set_min_width(120.0);
+                    if ui.button(lang.tr("ctx_copy_name")).clicked() {
+                        ui.ctx().copy_text(name.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button(lang.tr("ctx_copy_path")).clicked() {
+                        ui.ctx().copy_text(full_path.clone());
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(lang.tr("ctx_open_explorer")).clicked() {
+                        let _ = std::process::Command::new("explorer")
+                            .arg("/select,")
+                            .arg(&full_path)
+                            .spawn();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(lang.tr("ctx_recycle_bin")).clicked() {
+                        ui.close_menu();
+                        let path = full_path.clone();
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let ok = delete_path(&path, false);
+                            let _ = tx.send((path, ok));
+                        });
+                    }
+                    if ui.button(lang.tr("ctx_delete_permanent")).clicked() {
+                        ui.close_menu();
+                        let path = full_path.clone();
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let ok = delete_path(&path, true);
+                            let _ = tx.send((path, ok));
+                        });
+                    }
+                });
             });
-            if delete_req.get() {
-                *pending_delete = Some(full_path.clone());
-            }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            row.col(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(egui::Color32::GRAY, &size_str);
+                });
+            });
+
+            row.col(|ui| {
                 ui.colored_label(egui::Color32::GRAY, &date_str);
-                ui.colored_label(egui::Color32::GRAY, &size_str);
             });
         });
 
@@ -453,21 +536,21 @@ impl EverythingBrowser {
         }
 
         if node.expanded {
-            ui.indent(egui::Id::new(&node.name).with(&node.path), |ui| {
-                for child in &mut node.children {
-                    Self::render_node(
-                        ui,
-                        child,
-                        selected_path,
-                        pending_delete,
-                        sort_column,
-                        sort_ascending,
-                        client,
-                        lang,
-                        icon_cache,
-                    );
-                }
-            });
+            for child in &mut node.children {
+                Self::render_node(
+                    body,
+                    child,
+                    depth + 1,
+                    selected_path,
+                    delete_tx,
+                    sort_column,
+                    sort_ascending,
+                    client,
+                    lang,
+                    icon_cache,
+                    drive_total_space,
+                );
+            }
         }
     }
 }
@@ -477,11 +560,47 @@ impl eframe::App for EverythingBrowser {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             let clicked = ui
                 .horizontal_wrapped(|ui| {
-                    ui.label(self.lang.tr("toolbar_label"));
                     let mut clicked: Option<String> = None;
                     for drive in &self.drives {
                         let selected = self.selected_drive.as_deref() == Some(drive);
-                        if ui.selectable_label(selected, drive).clicked() {
+                        let info = get_drive_info(drive);
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(150.0, 36.0), egui::Sense::click());
+                        let bg = if selected {
+                            ui.style().visuals.selection.bg_fill
+                        } else if response.hovered() {
+                            ui.style().visuals.widgets.hovered.bg_fill
+                        } else {
+                            ui.style().visuals.window_fill()
+                        };
+                        ui.painter().rect_filled(rect, 3.0, bg);
+                        let inner = rect.shrink2(egui::vec2(6.0, 4.0));
+                        ui.painter().text(
+                            egui::pos2(inner.left(), inner.top() + 1.0),
+                            egui::Align2::LEFT_TOP,
+                            &format!("{}  {}", drive, fmt_size(info.total)),
+                            egui::FontId::proportional(12.0),
+                            ui.style().visuals.text_color(),
+                        );
+                        let bar_rect = egui::Rect::from_min_size(
+                            egui::pos2(inner.left(), inner.bottom() - 8.0),
+                            egui::vec2(inner.width() - 36.0, 8.0),
+                        );
+                        ui.painter().rect_filled(bar_rect, 3.0, egui::Color32::from_gray(50));
+                        if info.usage > 0.01 {
+                            let filled = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(bar_rect.width() * info.usage as f32, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(filled, 3.0, egui::Color32::from_rgb(0, 180, 0));
+                        }
+                        ui.painter().text(
+                            egui::pos2(bar_rect.right() + 4.0, bar_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &format!("{:.0}%", info.usage * 100.0),
+                            egui::FontId::proportional(10.0),
+                            egui::Color32::GRAY,
+                        );
+                        if response.clicked() {
                             clicked = Some(drive.clone());
                         }
                     }
@@ -521,105 +640,79 @@ impl eframe::App for EverythingBrowser {
             if !self.roots.is_empty() {
                 let sort_col = self.sort_column;
                 let sort_asc = self.sort_ascending;
+                let lang = self.lang;
+                let client = self.client.as_ref();
 
-                let mut clicked: Option<SortColumn> = None;
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new("  ").size(14.0)));
-                    let arrow = |col: SortColumn| -> &'static str {
-                        if col == sort_col {
-                            if sort_asc {
-                                " ▲"
-                            } else {
-                                " ▼"
-                            }
-                        } else {
-                            ""
-                        }
-                    };
-                    if ui
-                        .selectable_label(
-                            false,
-                            format!("{}{}", self.lang.tr("col_name"), arrow(SortColumn::Name)),
-                        )
-                        .clicked()
-                    {
-                        clicked = Some(SortColumn::Name);
+                let arrow = |col: SortColumn| -> &'static str {
+                    if col == sort_col {
+                        if sort_asc { " ▲" } else { " ▼" }
+                    } else {
+                        ""
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .selectable_label(
-                                false,
-                                format!(
-                                    "{}{}",
-                                    self.lang.tr("col_date"),
-                                    arrow(SortColumn::DateModified)
-                                ),
-                            )
-                            .clicked()
-                        {
-                            clicked = Some(SortColumn::DateModified);
-                        }
-                        if ui
-                            .selectable_label(
-                                false,
-                                format!("{}{}", self.lang.tr("col_size"), arrow(SortColumn::Size)),
-                            )
-                            .clicked()
-                        {
-                            clicked = Some(SortColumn::Size);
+                };
+                let mut clicked: Option<SortColumn> = None;
+
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::remainder())
+                    .column(Column::auto())
+                    .column(Column::auto())
+                    .header(22.0, |mut header| {
+                        header.col(|ui| {
+                            let text = format!("{}{}", lang.tr("col_name"), arrow(SortColumn::Name));
+                            if ui.selectable_label(false, text).clicked() {
+                                clicked = Some(SortColumn::Name);
+                            }
+                        });
+                        header.col(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let text = format!("{}{}", lang.tr("col_size"), arrow(SortColumn::Size));
+                                if ui.selectable_label(false, text).clicked() {
+                                    clicked = Some(SortColumn::Size);
+                                }
+                            });
+                        });
+                        header.col(|ui| {
+                            let text = format!("{}{}", lang.tr("col_date"), arrow(SortColumn::DateModified));
+                            if ui.selectable_label(false, text).clicked() {
+                                clicked = Some(SortColumn::DateModified);
+                            }
+                        });
+                    })
+                    .body(|mut body| {
+                        for root in &mut self.roots {
+                            Self::render_node(
+                                &mut body,
+                                root,
+                                0,
+                                &mut self.selected_path,
+                                &self.delete_tx,
+                                sort_col,
+                                sort_asc,
+                                client,
+                                lang,
+                                &mut self.icon_cache,
+                                self.drive_total_space,
+                            );
                         }
                     });
-                });
+
                 if let Some(col) = clicked {
                     self.toggle_sort(col);
                 }
-                ui.separator();
+            } else {
+                ui.label(self.lang.tr("prompt_select_disk"));
             }
-
-            egui::ScrollArea::both().show(ui, |ui| {
-                if self.roots.is_empty() {
-                    ui.label(self.lang.tr("prompt_select_disk"));
-                } else {
-                    for root in &mut self.roots {
-                        Self::render_node(
-                            ui,
-                            root,
-                            &mut self.selected_path,
-                            &mut self.pending_delete,
-                            self.sort_column,
-                            self.sort_ascending,
-                            self.client.as_ref(),
-                            self.lang,
-                            &mut self.icon_cache,
-                        );
-                    }
-                }
-            });
         });
 
-        if let Some(ref path) = self.pending_delete.clone() {
-            egui::Window::new(self.lang.tr("dlg_delete_title"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(path).strong());
-                    ui.checkbox(&mut self.permanent_delete, self.lang.tr("dlg_delete_permanent"));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(self.lang.tr("btn_delete")).clicked() {
-                            delete_path(path, self.permanent_delete);
-                            Self::remove_node(&mut self.roots, path);
-                            self.pending_delete = None;
-                            self.selected_path = None;
-                            self.permanent_delete = false;
-                        }
-                        if ui.button(self.lang.tr("btn_cancel")).clicked() {
-                            self.pending_delete = None;
-                            self.permanent_delete = false;
-                        }
-                    });
-                });
+        while let Ok((path, ok)) = self.delete_rx.try_recv() {
+            if ok {
+                Self::remove_node(&mut self.roots, &path);
+                if self.selected_path.as_deref() == Some(&path) {
+                    self.selected_path = None;
+                }
+            }
         }
     }
 }
@@ -663,7 +756,8 @@ fn get_logical_drives() -> Vec<String> {
     let mut drives = Vec::new();
     for c in b'A'..=b'Z' {
         let path = format!("{}:\\", c as char);
-        if std::path::Path::new(&path).exists() {
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        if unsafe { GetDriveTypeW(PCWSTR::from_raw(wide.as_ptr())) } == 3 {
             drives.push(format!("{}:", c as char));
         }
     }
@@ -721,6 +815,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             setup_fonts(cc);
+            let (delete_tx, delete_rx) = mpsc::channel();
             Ok(Box::new(EverythingBrowser {
                 client,
                 folder_size_indexed,
@@ -729,10 +824,11 @@ fn main() -> eframe::Result<()> {
                 roots: Vec::new(),
                 selected_drive: None,
                 selected_path: None,
-                pending_delete: None,
-                permanent_delete: false,
+                delete_tx,
+                delete_rx,
                 sort_column: SortColumn::Size,
                 sort_ascending: false,
+                drive_total_space: 0,
                 icon_cache: HashMap::new(),
             }))
         }),
