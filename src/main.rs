@@ -72,7 +72,10 @@ fn filetime_to_string(ft: FILETIME) -> String {
     let value: u64 = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
     let unix_seconds = (value / 10_000_000).saturating_sub(11644473600);
     DateTime::from_timestamp(unix_seconds as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|dt| {
+            let local = dt.with_timezone(&chrono::Local);
+            local.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -92,7 +95,6 @@ struct FileNode {
     is_folder: bool,
     children: Vec<FileNode>,
     expanded: bool,
-    loaded: bool,
 }
 
 fn filetime_value(ft: &FILETIME) -> u64 {
@@ -297,7 +299,6 @@ impl EverythingBrowser {
                             is_folder: item.flags.contains(IpcItemFlags::IS_FOLDER),
                             children: Vec::new(),
                             expanded: false,
-                            loaded: false,
                         })
                     })
                     .collect();
@@ -317,10 +318,7 @@ impl EverythingBrowser {
     ) {
         let client = match client {
             Some(c) => c,
-            None => {
-                node.loaded = true;
-                return;
-            }
+            None => return,
         };
         let full_path = format!("{}\\{}", node.path, node.name);
         let query = QueryInfo::new(format!("parent:\"{}\"", full_path))
@@ -352,16 +350,13 @@ impl EverythingBrowser {
                             is_folder: item.flags.contains(IpcItemFlags::IS_FOLDER),
                             children: Vec::new(),
                             expanded: false,
-                            loaded: false,
                         })
                     })
                     .collect();
                 sort_nodes(&mut node.children, sort_column, sort_ascending);
-                node.loaded = true;
             }
             Err(e) => {
                 eprintln!("load_children failed for '{}': {:?}", full_path, e);
-                node.loaded = true;
             }
         }
     }
@@ -530,7 +525,6 @@ impl EverythingBrowser {
         if toggle {
             node.expanded = !node.expanded;
             if node.expanded {
-                node.loaded = false;
                 Self::load_children(node, sort_column, sort_ascending, client);
             }
         }
